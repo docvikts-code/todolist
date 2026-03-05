@@ -4,12 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TaskFlow — Todo App</title>
-<link rel="manifest" href="manifest.json">
+<link rel="manifest" id="pwa-manifest">
 <meta name="theme-color" content="#a78bfa">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="TaskFlow">
-<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" id="apple-icon">
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -85,7 +85,23 @@
 
   header {
     display:flex; align-items:center; justify-content:space-between;
-    margin-bottom:28px; animation:fadeDown .6s ease both;
+    margin-bottom:28px; animation:fadeDown .6s ease both; gap:12px; flex-wrap:wrap;
+  }
+  .header-right { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .btn-install {
+    background:linear-gradient(135deg, rgba(56,189,248,.25), rgba(74,222,128,.15));
+    border:1px solid rgba(56,189,248,.4);
+    border-radius:12px; color:var(--accent2);
+    cursor:pointer; font-family:'Syne',sans-serif; font-weight:700;
+    padding:8px 16px; font-size:.82rem; white-space:nowrap;
+    transition:all .2s; display:flex; align-items:center; gap:6px;
+    animation: pulse-install 2s ease-in-out infinite;
+  }
+  .btn-install:hover { transform:translateY(-2px); box-shadow:0 4px 16px rgba(56,189,248,.3); }
+  .btn-install.hidden { display:none; }
+  @keyframes pulse-install {
+    0%,100% { box-shadow: 0 0 0 0 rgba(56,189,248,.3); }
+    50% { box-shadow: 0 0 0 6px rgba(56,189,248,.0); }
   }
   .logo {
     font-family:'Syne',sans-serif; font-size:2rem; font-weight:800;
@@ -270,7 +286,15 @@
   }
   .task-item:hover .drag-handle { opacity:.8; }
 
-  /* notification reminder chips on tasks */
+  /* SW status */
+  .sw-status {
+    font-size:.75rem; padding:8px 14px; border-radius:10px; margin-bottom:16px;
+    display:flex; align-items:center; gap:8px;
+    animation:fadeDown .5s ease both;
+  }
+  .sw-status.ok { background:rgba(74,222,128,.1); border:1px solid rgba(74,222,128,.2); color:#4ade80; }
+  .sw-status.warn { background:rgba(251,191,36,.1); border:1px solid rgba(251,191,36,.2); color:#fbbf24; }
+  .sw-status.hidden { display:none; }
   .notif-chips { display:flex; gap:4px; flex-wrap:wrap; margin-top:4px; }
   .notif-chip {
     font-size:.68rem; padding:2px 7px; border-radius:20px;
@@ -280,6 +304,10 @@
 
   @keyframes fadeDown { from{opacity:0;transform:translateY(-16px)} to{opacity:1;transform:translateY(0)} }
 </style>
+<!-- Firebase SDK -->
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
 </head>
 <body>
 <div class="bg"></div>
@@ -309,11 +337,18 @@
 
   <header>
     <div class="logo">TaskFlow</div>
-    <div class="stats">
-      <div class="stat-chip">Всього: <span id="stat-total">0</span></div>
-      <div class="stat-chip">Виконано: <span id="stat-done">0</span></div>
+    <div class="header-right">
+      <button class="btn-install hidden" id="btn-install-header" onclick="installPWA()">
+        📲 Встановити додаток
+      </button>
+      <div class="stats">
+        <div class="stat-chip">Всього: <span id="stat-total">0</span></div>
+        <div class="stat-chip">Виконано: <span id="stat-done">0</span></div>
+      </div>
     </div>
   </header>
+
+  <div class="sw-status hidden" id="sw-status"></div>
 
   <div class="glass add-form">
     <div class="form-row">
@@ -418,40 +453,154 @@ async function syncTasksToIDB(tasks) {
     const db = await openIDB();
     const tx = db.transaction('kv', 'readwrite');
     tx.objectStore('kv').put(tasks, 'tasks');
+    tx.objectStore('kv').put(ICONS['192'], 'icon192');
   } catch(e) { console.warn('IDB sync failed', e); }
+  if (navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: 'TASKS_UPDATED', tasks });
+  }
 }
 
-// ── Service Worker registration ───────────────────────────────────────────────
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js').then(reg => {
-    console.log('SW registered', reg.scope);
-    // Try periodic background sync (Chrome only, needs HTTPS)
-    if ('periodicSync' in reg) {
-      navigator.permissions.query({ name: 'periodic-background-sync' }).then(status => {
-        if (status.state === 'granted') {
-          reg.periodicSync.register('check-tasks', { minInterval: 60 * 1000 });
-        }
-      }).catch(() => {});
-    }
-  }).catch(e => console.warn('SW failed', e));
+
+// ── Inline icons (base64) ─────────────────────────────────────────────────────
+const ICONS = {
+  "72": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEgAAABICAYAAABV7bNHAAABbUlEQVR4nO3cMU7DMBhA4R/ExMxJmHqpnqHiDFyKiZMws8JkCSVxntOYOrXfN1Zg5X+yUzWIRkhSOw97F3h5fv2pcSH/6ev78+o5r/rFe4iSszXWph++5zBTpaEeSxfsKU5E+TxFgXqLk5TMhYF6jZPQfKuBeo+TrM2ZDTRKnCQ3b/FNelSLgUbbPcnS3O4gYCAwCzTq8Uqm87uDgIGAgYCBwFPNxd7fPmout8v5cqqyTrUddKQ4EfWuxyMGDAQMBAwEqgWq9a5RS63rmT3Zv/Vnsem7zflyWnztlv7+xcMjBgwEDAQMBAwEDAQMBAwEDAQMBAwEDAQMBAwEDAQMBAwEDASaB6LHqa2fdTcPFJGP0DpOxAEe2h+RD+03MBAwEDAQMBAwEDAQmAXa8w+wPZjO7w4CBgKLgUY9Zktzu4NANtBouyg37+oOGiXS2px4xHqPRPMV3YN6jVQyV/FNurdIpfP47S/A7w+S1NIvGApoDghT+/kAAAAASUVORK5CYII=",
+  "96": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAB7ElEQVR4nO3dMU7DMBhA4YCYmDkJUy/VM1ScgUsxcRLmrjB1aLAT27H94vR9IxJN9b/8CYKgTpMkSUI8tXrht9f331avTfm5flefV9UXPOLQY2rFqPIijzT4ua0hNn3zIw9+rjTEc+kBHf690nlkV3Pw63K2IWsDHH6anDklB3D4eVLnVXwPUB1JATz7y6TMbTWAw99mbX5egmCLATz761iaoxsAiwbw7K8rNk83AGYAWDCAl582QnN1A2AGgBkAZgDYS68DfX589TpUNefLqfkxumzAiMOfpj7vu3mAUYd/0/r9ew+AGQBmAJgBYM0D9PhRrqXW77/LBowaocf7Dj7BtdffhoZ+JDxfTtGv79H8qTnvATADwAwAMwDMADADwAwAMwDMADADwAwAMwDMADADwAwAMwDMADADwAwAMwDMADADwAwAMwDMADADwIYKkPq44V4fSwwZKsARdfsvyVpuZ/dID+QuGerp6CPw6eidMQDMADADwAwAMwDMADADwIIBWnxakMJzdQNgBoBFA3gZqis2TzcAthjALahjaY5uAGw1gFuwzdr8kjbACGVS5uYlCJYcwC3IkzqvrA0wQpqcORUP1D/c/1dyghbfA9yGe6Xz8BO1N0I/UXvukULs6jPlQ44Yw8uuJKmmP5TMiBT4JLs7AAAAAElFTkSuQmCC",
+  "128": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAACj0lEQVR4nO3cO07rUBRA0QuiomYkVJlUxhAxBiZFxUioaaFAaQDb9//J3qt9UhL5bB8bw0sIkiRJkiSQu1Fv/PT4/DXqvWf18fnefR7d3tCBp+sRRPM3cPDlWobQ7IUdfH0tQqj+gg6+vZoh3Nd6oRAcfi81j3O1ABx+X7WOd/EqcfDjlVwSijaAw59DyRyyA3D4c8mdR9WbQK0nKwDP/jnlzCU5AIc/t9T5JAXg8NeQMifvAeCiA/DsX0vsvNwAcFEBePavKWZubgC4wwA8+9d2ND83AJwBwBkA3G4AXv9vw94c3QBwBgBnAHAGAPcw+gNcvb68jf4I3Z0vp9EfYf+vgnv8FEAc/G89Qtj6y2EvAXBDA/Ds/zHyOLgB4AwAzgDgDADOAOAMAG5oADM8CZvByOPgBoAb/ij4ivhQqOeZv/UoeJoAWtqL63w5Hf77LfB3AfqXAcAZAJwBwBkAnAHAGQCcAcAZAJwBwBkAnAHAGQCcAcAZAJwBwBkAnAHAGQCcAcAZAJwBwBkAnAHAGQCcAcAZAJwBwBkAnAHAGQCcAcAZAJwBwBkAHCKA3O/5uZXvB9qDCCCE9GEShh8CKIAQ4odKGX4IsABCOB4uafghQL4nUH5PoDYYAJwBwBkAnAHAGQCcAcAZAJwBwBkA3G4AW48PtZa9OboB4AwAzgDgDgPwPmBtR/NzA8BFBeAWWFPM3NwAcNEBuAXWEjsvNwBcUgBugTWkzCl5AxjB3FLnk3UJMII55czFewC47ADcAnPJnUfRBjCCOZTModoA/W9k/dU4AavdA7gN+qp1vKveBBpBHzWPc7OBeUmor8UJ1vyMNYRyLTdrt5VtCOl6XFKHXbMN4i/voSRJkiS19w1AVbL6dSp/sAAAAABJRU5ErkJggg==",
+  "144": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAJAAAACQCAYAAADnRuK4AAAC2UlEQVR4nO3dPY7UQBSF0QIREbMSIjbFGhBrYFNErIR4UggQPxIwbftWuZ5d5yxgxqr3zbNbPepuDQAAAIAVvJh9AT+9ef322+xruJqvT1+mz2/aBQimvxlBnfoLRXOes2I65ZcIZ57RIQ394cKpY1RIL0f80NbEU82oeQwJSDw1jZhL17UmnOvodUvrtoHEcy295tUlIPFcU4+5xQGJ59rS+UUBiecekjkOexnPGg4HZPvcy9F5HgpIPPd0ZK67AxLPve2dr2cgIrsCsn3WsGfONhCRzQHZPmvZOm8biIiAiGwKyO1rTVvmbgMRERARARF5GJDnn7U9mr8NRERARAREREBEBETk1ewL+J9PHz/PvoRy3n94N/sS/lJyA4nn3yqeS7mAKh5SJdXOp1RA1Q6nqkrnVCogrkdARAREREBEBEREQEQERERAREoFVPG9nooqnVOpgFqrdTgVVTufcgG1Vu+Qqqh4Lg8/K/ju/1Tf432lioPt6bnPlC65gbgOAREREBEBEREQEQERERARAREREBEBEREQEQERERARAREREBEBEREQEQERERARAREREBEBEREQEQERERARAREREBEBEREQEQERERARAREREBEBEREQEQERERARARFZPqD0I3rv/hG/jywfUGvHI1g9ntYE9MveGMTzg4D+sDUK8fy2/Fcd8JivOmAYAREREBEBEREQEQERERARAREREBEBEREQEQEReRjQc2+kcX+P5m8DEREQEQER2RSQ56A1bZm7DUREQEQ2B+Q2tpat87aBiOwKyBZaw54520BEdgdkC93b3vke2kAiuqcjcz18CxPRvRydp2cgIlFAttA9JHOMN5CIri2dX5dbmIiuqcfcuj0Diehaes1ryNB9plBdvf/Qh7wKs41qGjGXYS/jRVTLqHmcMmS3tHlG/yGfuiWEdJ6z7gDTbjNi6m/GY0OZ5xRB7ec5EwAAANjhO7WkvhgSa1ZfAAAAAElFTkSuQmCC",
+  "152": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAJgAAACYCAYAAAAYwiAhAAADCklEQVR4nO3dsZHUQBCG0YHCwiYSLJIiBooYSAqLSLDPBfc4rm5H0vyalua9AFjV9FctXS21ag0AAAAAgEPezb6A13z6+PnP7Gu4qt9Pv0rNtMTFCCpndnDTPlxU55sR2+kfKKz5zgzttA8SVj1nhBb/AGHVlwztfeofbk1cV5GcUywwcV1Lal7DV6Owrm/kLXPoBhPXPYyc47DAxHUvo+Y5JDBx3dOIuUb/ioTDgdle93Z0vocCE9cajsx5d2DiWsveeXsGI2pXYLbXmvbM3QYjanNgttfats7fBiNqU2C2F61t68AGI0pgRHUH5vbIc7092GBECYwogRHVFZjnL17T04UNRpTAiBIYUQIj6sPsC+jx4/vP2ZdQ1tdvX2ZfwpvKbzBxva36+ZQOrPrhVVH5nMoGVvnQKqp6XiUDq3pY1VU8t5KBcR8CI0pgRAmMKIERJTCiSgZW/euPqiqeW8nAWqt5WJVVPa+ygbVW99CqqXxOpQNrrfbhVVD9fLp+D32V/5M/8quW6oMf5dFv6pffYFybwIgSGFECI0pgRAmMKIERJTCiBEaUwIgSGFECI0pgRAmMKIERJTCiBEaUwIgSGFECI0pgRAmMKIERJTCiBEaUwIgSGFECI0pgRAmMKIERJTCiBEaUwIgSGFECI0pgRAmMKIERJTCiBEaUwJ4Z9XaOVd7y0UNgRAnshaPbx/b6l8BesTcScf3P29Ye6HkD28phPXrbmsA4xOv8mEpgRAmMKIERJTCiBEaUwIgSGFECI0pgRAmMqK7AHn3fxJp6urDBiBIYUQIjqjswz2E819uDDUaUwIjaFJjbJK1t68AGI2pzYLbY2rbO3wYjaldgttia9szdBiNqd2C22Fr2zvvQBhPZGo7M+fAtUmT3dnS+nsGIGhKYLXZPI+Y6bIOJ7F5GzXPoLVJk9zByjrEg/KbY9SQWROwh3za7ltS8on9FiuwaknM6LQC3zHrOWACnbxihzXfmnWXaLUxo55vxyFLiGUlsObOfg0sE9pLg9psdFAAAAACs6C8eF9DZz2ClvQAAAABJRU5ErkJggg==",
+  "192": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAACuUlEQVR4nO3bMW4iQRBAUbA2IuYkRL6Uz2D5DL6Ub4Uj57vLDOPq/14OKnX3bw3ScL5ebvcTRL0cPQAcSQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZAmANIEQJoASBMAaQIgTQCkCYA0AZD25+gBtvb58XX0CMt7e389eoTNnK+X2/3oIbbg4D/fCiEs8Qjk8B9jhXUfH8AKmzDZ9PUfHwA8YnQA02+fVUzeh9EBwKMEQJoASBMAaQIgTQCkCYA0AZA2OoAVXsZaweR9GB0APGp8AJNvnxVMX//xAZxO8zdhqhXWfZk/xPyY/GLWFCsc/B/LBfAb7BnhSofvN1jiEQj+lwBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAtjB2/vrqO8tEwBpAtjJ1re1238fAiBNADva6tZ2++/nfL3c7kcPUfD58fXPn3Hw9yeAJ/ubEBz85xEAaX4DkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBIEwBpAiBNAKQJgDQBkCYA0gRAmgBI+wZrXzV9o10LPwAAAABJRU5ErkJggg==",
+  "384": "data:image/png;base64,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",
+  "512": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAJi0lEQVR4nO3awXEaQRBA0cXlE2ci4URSikGlGJSUssInXDYlbA62dmb+exHMHqb778LhdDxfNwAg5dveBwAAvp4AAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAICg73sfgHm8v33sfQTgCS+vl72PwAQOp+P5uvchGJelD3MTAzwiAPiUxQ9rEQLcEwD8xuKHtQkBbvwJkJ8sf1ife86NAGDbNkMBStx3tk0AsBkGUOTeIwDiDAHocv/bBECYyw+YA10CIMqlB27MgyYBAABBAiBI7QP3zIUeAQAAQQIgRuUDj5gPLQIAAIIEAAAECYAQn/eAvzEnOgQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAAECQAACBIAABAkAAAgCABAABBAgAAggQAAAQJAAAIEgAhL6+XvY8ADM6c6BAAABAkAAAgSADE+LwHPGI+tAgAAAgSAEEqH7hnLvQIAAAIEgBRah+4MQ+aBECYSw+YA10CIM7lhy73v00AYAhAkHuPAGDbNsMAStx3tk0A8AtDAdbnnnNzOB3P170PwXje3z72PgLwD1n83BMA/JEQgLlZ/DwiAHiaGIA5WPo8QwDAAIpxZUnBvvwJEACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAAAgSAAAQJAAAIEgAAECQAACAIAEAAEECAACCBAAABAkAGMDL62XvI3yp2vPCiAQAAAQJAAAIEgAAECQAYBCV38UrzwmjEwAAECQAYCCrvx2v/nwwEwEAAEECAAaz6lvyqs8FsxIAMKDVluVqzwMrEAAAECQAYFCrvDWv8hywGgEAA5t9ec5+fliZAIDBzbpEZz03VAgAmMBsy3S280LR4XQ8X/c+BPC897ePvY/wkMUP8/AFACYz6pId9VzA53wBgImN8DXA4oc5CQBYwB4hYPHD3AQALOh/BIGFD2sRAAAQ5E+AABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAgSAAAQJAAAIAgAQAAQQIAAIIEAAAECQAACBIAABAkAAAg6AduRYXJCkeR0QAAAABJRU5ErkJggg==",
+};
+
+// ── Inline PWA Manifest ───────────────────────────────────────────────────────
+function injectManifest() {
+  const manifest = {
+    name: "TaskFlow — Todo App",
+    short_name: "TaskFlow",
+    description: "Glassmorphism todo з нагадуваннями",
+    start_url: "./index.html",
+    scope: "./",
+    display: "standalone",
+    background_color: "#070714",
+    theme_color: "#a78bfa",
+    orientation: "portrait-primary",
+    lang: "uk",
+    prefer_related_applications: false,
+    icons: [
+            { src: ICONS["72"], sizes: "72x72", type: "image/png", purpose: "any" },
+      { src: ICONS["96"], sizes: "96x96", type: "image/png", purpose: "any" },
+      { src: ICONS["128"], sizes: "128x128", type: "image/png", purpose: "any" },
+      { src: ICONS["144"], sizes: "144x144", type: "image/png", purpose: "any" },
+      { src: ICONS["152"], sizes: "152x152", type: "image/png", purpose: "any" },
+      { src: ICONS["192"], sizes: "192x192", type: "image/png", purpose: "maskable" },
+      { src: ICONS["384"], sizes: "384x384", type: "image/png", purpose: "maskable" },
+      { src: ICONS["512"], sizes: "512x512", type: "image/png", purpose: "maskable" },
+    ]
+  };
+  const blob = new Blob([JSON.stringify(manifest)], {type:'application/manifest+json'});
+  const url = URL.createObjectURL(blob);
+  document.getElementById('pwa-manifest').setAttribute('href', url);
+  // Apple touch icon
+  document.getElementById('apple-icon').setAttribute('href', ICONS['192']);
 }
+injectManifest();
+
+// ── Firebase + FCM Setup ──────────────────────────────────────────────────────
+const FB_CONFIG = {
+  apiKey: "AIzaSyDxKm4WjGFaU5IIzIcoKuvsg4_txmV0qK4",
+  authDomain: "taskflow-aff2b.firebaseapp.com",
+  projectId: "taskflow-aff2b",
+  storageBucket: "taskflow-aff2b.firebasestorage.app",
+  messagingSenderId: "514083043856",
+  appId: "1:514083043856:web:e8ed92c7acbee6f42b6895",
+  databaseURL: "https://taskflow-aff2b-default-rtdb.firebaseio.com"
+};
+const VAPID_KEY = "BOzq8Vw438Y-qqsTO1JliqmpYrXD1Q6laBeHg7xpBC0m4tUwmYNJfQfdN0lsGkw-O0pUzpjpYCRrPCC1ZYdXZnM";
+
+const fbApp = firebase.initializeApp(FB_CONFIG);
+const fbDB  = firebase.database();
+const fbMsg = firebase.messaging();
+
+let UID = localStorage.getItem('taskflow-uid');
+if (!UID) { UID = 'u_' + Math.random().toString(36).slice(2, 10); localStorage.setItem('taskflow-uid', UID); }
+
+// Sync tasks to Firebase so GitHub Actions can read them
+async function syncToFirebase() {
+  try {
+    const tasksObj = {};
+    tasks.forEach(t => { tasksObj[t.id] = t; });
+    await fbDB.ref(`users/${UID}/tasks`).set(tasksObj);
+  } catch(e) { console.warn('Firebase sync:', e.message); }
+}
+
+// ── Override save to also push to Firebase ────────────────────────────────────
+const _baseSave = save;
+function save() { _baseSave(); syncToFirebase(); }
+
+// ── FCM: get push token and save to DB ───────────────────────────────────────
+function showSwStatus(msg, type) {
+  const el = document.getElementById('sw-status');
+  el.textContent = msg; el.className = `sw-status ${type}`;
+  if (type === 'ok') setTimeout(() => el.classList.add('hidden'), 8000);
+}
+
+async function setupFCM() {
+  try {
+    const swReg = await navigator.serviceWorker.register('./firebase-messaging-sw.js');
+    const token = await fbMsg.getToken({ vapidKey: VAPID_KEY, serviceWorkerRegistration: swReg });
+    if (token) {
+      await fbDB.ref(`users/${UID}/fcmToken`).set(token);
+      await syncToFirebase();
+      showSwStatus('✅ Push-нагадування активні — прийдуть навіть коли додаток закритий!', 'ok');
+    }
+  } catch(e) {
+    console.warn('FCM error:', e);
+    showSwStatus('⚠️ Push не налаштовано: відкрий додаток і дозволь сповіщення', 'warn');
+  }
+}
+
+// Handle foreground messages
+fbMsg.onMessage(payload => {
+  const n = payload.notification || {};
+  if (Notification.permission === 'granted') {
+    new Notification(n.title || '⏰ TaskFlow', { body: n.body, icon: ICONS['192'] });
+  }
+});
+
+// ── Service Worker + FCM init ─────────────────────────────────────────────────
+if ('serviceWorker' in navigator && 'Notification' in window) {
+  if (Notification.permission === 'granted') {
+    setupFCM();
+  }
+} else {
+  showSwStatus('⚠️ Цей браузер не підтримує push-сповіщення', 'warn');
+}
+
 
 // ── PWA install prompt ────────────────────────────────────────────────────────
 window.addEventListener('beforeinstallprompt', e => {
   e.preventDefault();
   deferredInstallPrompt = e;
   document.getElementById('install-banner').classList.remove('hidden');
+  document.getElementById('btn-install-header').classList.remove('hidden');
 });
 function installPWA() {
-  if (!deferredInstallPrompt) return;
+  if (!deferredInstallPrompt) {
+    // Fallback: show manual instruction
+    alert('Щоб встановити:\n1. Натисни меню ⋮ у Chrome\n2. Вибери "Додати на головний екран"\n3. Натисни "Встановити"');
+    return;
+  }
   deferredInstallPrompt.prompt();
-  deferredInstallPrompt.userChoice.then(() => {
+  deferredInstallPrompt.userChoice.then(choice => {
     deferredInstallPrompt = null;
     document.getElementById('install-banner').classList.add('hidden');
+    document.getElementById('btn-install-header').classList.add('hidden');
   });
 }
 window.addEventListener('appinstalled', () => {
   document.getElementById('install-banner').classList.add('hidden');
+  document.getElementById('btn-install-header').classList.add('hidden');
 });
 
 // ── Notification permission ───────────────────────────────────────────────────
@@ -465,8 +614,8 @@ async function requestNotifPermission() {
   const perm = await Notification.requestPermission();
   document.getElementById('notif-banner').classList.add('hidden');
   if (perm === 'granted') {
-    scheduleBrowserAlarms();
-    new Notification('TaskFlow ✅', { body: 'Нагадування увімкнені! Не пропустиш жодного дедлайну.', icon: './icons/icon-192.png' });
+    scheduleBrowserAlarms(); // keep local alarms as fallback
+    setupFCM();              // setup real FCM push
   }
 }
 
@@ -501,8 +650,8 @@ function scheduleBrowserAlarms() {
               navigator.serviceWorker.ready.then(reg => {
                 reg.showNotification(`${r.emoji} TaskFlow: «${task.title}»`, {
                   body: `До дедлайну залишилось ${r.label}!\n${formatDateTime(task.deadline, task.time)}`,
-                  icon: './icons/icon-192.png',
-                  badge: './icons/icon-96.png',
+                  icon: ICONS['192'],
+                  badge: ICONS['96'],
                   vibrate: [200,100,200],
                   tag: key,
                   data: { taskId: task.id }
@@ -510,7 +659,7 @@ function scheduleBrowserAlarms() {
               }).catch(() => {
                 new Notification(`${r.emoji} TaskFlow: «${task.title}»`, {
                   body: `До дедлайну залишилось ${r.label}!`,
-                  icon: './icons/icon-192.png'
+                  icon: ICONS['192']
                 });
               });
               sessionStorage.setItem(key, '1');
@@ -732,7 +881,12 @@ syncTasksToIDB(tasks);
 scheduleBrowserAlarms();
 renderTasks();
 
-// Re-check alarms every minute (handles page being open long time)
+// If notifications already granted — setup FCM immediately
+if ('Notification' in window && Notification.permission === 'granted') {
+  setupFCM();
+}
+
+// Re-check alarms every minute
 setInterval(scheduleBrowserAlarms, 60000);
 </script>
 </body>
